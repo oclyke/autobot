@@ -178,3 +178,154 @@ export AUTOBOT_GENERATE_MODEL=markov AUTOBOT_TEMPERATURE=0.7 LOGURU_LEVEL=INFO
 
 `.corpus/` and `.data/` are generated and git-ignored. A fresh clone starts
 without them, and the commands create them as needed.
+
+## What I learned
+
+Key points from building this, most of which were new to me.
+
+### The task
+
+- A language model only ever answers one question: given the text so far,
+  what are the probabilities of each possible next token? Here a token is
+  one of 95 printable ASCII characters.
+- Generating text means repeating that: sample a token from the probabilities,
+  append it, and ask again. Every model here has the same `predict(state)`
+  interface, returning 95 probabilities. That is why models can be swapped
+  without touching `generate`.
+
+### Measuring models
+
+- **Validation loss** is the yardstick: the average of `-log p(the actual next
+  character)` over text the model never trained on (the last 10% of each
+  book). Lower is better. Guessing uniformly scores `ln 95 = 4.55`.
+- Compare models by this number, not by reading samples. A difference like
+  1.43 versus 1.38 is invisible by eye but real.
+- Keep a **training-set loss** too. The gap between it and validation loss
+  shows how much the model is memorizing rather than generalizing.
+- When comparing settings, fix the random seed and rerun a known
+  configuration first. If it doesn't reproduce, the comparison means nothing.
+  Seed-to-seed noise here was about 0.002, so smaller differences are ties.
+
+### Markov chains
+
+- An order-k Markov model looks only at the last k characters, and is just
+  counting: how often did each character follow this context in the training
+  text?
+- A full table would have 95^k rows (81 million at k = 3). Only contexts that
+  actually occur need storing, so a dict of dicts keeps it manageable.
+- Store **counts, not probabilities**. Counts from several books simply add,
+  and smoothing can change later without retraining.
+- **Backoff:** when a long context was never seen, fall back to a shorter one,
+  down to the empty context (plain character frequencies), which always exists.
+- Bigger windows are not always better. On 7 books, window 4 was best (1.432).
+  Window 6 was worse (1.554), because most 6-character contexts appear too
+  rarely to count reliably. Large windows also start copying the training text.
+
+### Sampling and temperature
+
+- Temperature reshapes the probabilities before sampling: `p ** (1/T)`, then
+  renormalize. `T < 1` sharpens (more predictable), `T > 1` flattens (more
+  random). `T = 0` always takes the top choice and tends to fall into loops
+  (`the was a started the was a started…`).
+- Divide by the largest probability before raising to `1/T`. Otherwise a tiny
+  `T` rounds every probability to 0 and the result is NaN.
+- Temperature can't resurrect a character the model gave zero probability;
+  only smoothing can.
+
+### MLPs (neural networks)
+
+- **Embeddings:** every character gets a learned vector (`d` numbers). It
+  describes the character itself (vowel, punctuation, capital…), not its
+  context. Characters that behave alike end up with similar vectors, and that
+  is what lets the model generalize to contexts it never saw, which the Markov
+  model can't do.
+- **Concatenation:** the last k embeddings are joined into one vector. Position
+  matters: `'e'` in slot 1 lands in different numbers than `'e'` in slot 8.
+- **Hidden layer:** `tanh(x @ W1 + b1)`. Each column of `W1` is a pattern
+  detector for the input. The `tanh` nonlinearity is essential: without it,
+  two matrix multiplies collapse into one and the model can only learn
+  weighted sums.
+- **Output layer:** `h @ W2 + b2` gives one score (logit) per character. Each
+  column of `W2` is a template for one output character, and `b2` learns how
+  common each character is.
+- **Softmax** turns scores into probabilities: `exp`, then divide by the sum.
+  The rows sum to 1 by construction, not because anything is learned. So
+  raising the correct character's probability necessarily lowers the others.
+  Subtracting the row's maximum first prevents `exp` from overflowing and
+  doesn't change the result.
+
+### Training
+
+- The loop: **forward** (predict a batch), **loss** (cross-entropy),
+  **backward** (the chain rule, layer by layer in reverse, to get every
+  weight's gradient), **update** (`weight -= learning_rate * gradient`).
+- Gradients worth remembering: softmax and cross-entropy together give
+  `p - onehot`; through `tanh` it's `1 - h**2`.
+- Embedding gradients need `np.add.at`. `C[X] += dE` silently drops updates
+  when a character appears more than once in a batch, which is nearly always.
+- Starting weights need the right scale. If they're right, the first loss is
+  close to uniform guessing (4.55), meaning the model starts out knowing nothing.
+
+### numpy
+
+- **Broadcasting** builds index grids without loops: a column of start
+  positions plus a row `0..k-1` gives every window's positions at once.
+- **Fancy indexing** (`ids[positions]`, `C[X]`) returns an array shaped like
+  the index array. It copies, so every character gets stored k times when
+  windows are built in advance: about 1.9 GB at window 64.
+
+### PyTorch and the GPU
+
+- PyTorch's **autograd** computes the gradients written out by hand in the numpy
+  MLP: `loss.backward()` and `optimizer.step()` replace the backward pass and
+  update. On the same weights the two implementations agree to within 5e-7.
+- The GPU trained about **9× faster** than numpy (22 s against 200 s).
+- The GPU was **slower for generating text** (1.4 s against 0.2 s for 1,000
+  characters). One character at a time is too little work to keep it busy,
+  and starting CUDA takes about a second. So: train on the GPU, generate in
+  numpy, using the same saved weights.
+- A small network saturates a small GPU quickly. Raising the batch from 256
+  to 16,384 windows gained only 1.6× throughput on an RTX 2060.
+
+### What the experiments showed
+
+All on 7 books (4.15M characters), same held-out text:
+
+| Model | Validation loss |
+|---|---|
+| Uniform guessing | 4.554 |
+| Markov, window 3 | 1.585 |
+| MLP, 512 hidden units, lr 0.1, 30K steps (the starting point) | 1.561 |
+| MLP, same but lr 0.3 | 1.490 |
+| Markov, window 4 (the best Markov model) | 1.432 |
+| MLP, 512 units, 100K steps, cosine schedule | 1.432 |
+| MLP, 512 units, 300K steps, cosine schedule | 1.404 |
+| **MLP, 2,048 units, 100K steps, cosine schedule** | **1.376** |
+
+- **Learning rate** mattered a lot. 0.3 was best at every window size. Too low
+  learns too slowly in the steps available; too high is noisy, and becomes
+  unstable for wide windows.
+- **Longer MLP windows made things worse** (window 8: 1.490, window 64: 1.707).
+  Each position has its own weights in `W1`, so the model must learn separately
+  what a character means at every distance. This is the problem attention
+  solves.
+- **More steps** helped, with diminishing returns: 100K steps tied Markov, 300K
+  beat it.
+- **The learning-rate schedule** barely changed the final result: cosine,
+  linear and a single drop finished within 0.002. What matters is ending at a
+  low learning rate; most of the improvement comes in that final phase. Cosine
+  gives a smoother, more readable loss curve.
+- **Model size** was the biggest lever: 512 to 2,048 hidden units improved the
+  loss from 1.432 to 1.376. 4,096 did worse within the same budget because it
+  hadn't finished learning; its training-set loss was worse too.
+- Bigger and longer-trained models memorize more (the train/validation gap grew
+  from 0.03 to 0.09). More training text is the remedy when that starts to
+  hurt.
+
+### Where next
+
+The MLP sees a fixed window, with separate weights for every slot. A
+**transformer** replaces that with attention: each position learns which
+earlier characters to look at, at any distance. It trains on every position of
+a sequence at once, and usually needs AdamW and a warm-up. See
+[ARCHITECTURES.md](ARCHITECTURES.md).
