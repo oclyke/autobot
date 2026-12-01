@@ -1,3 +1,8 @@
-.corpus
-.data
-.venv
+# Local virtual environment
+.venv/
+
+# Generated data: downloaded books, trained models, generated text
+.corpus/
+.data/
+
+__pycache__/

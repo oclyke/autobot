@@ -9,10 +9,13 @@ import numpy as np
 import click
 from loguru import logger
 
-STATE_FILE = ".data/state.txt"
-MARKOV_FILE = ".data/markov.json"
-CORPUS_DIR = ".corpus"
-TEMPERATURE = 1.0
+# Settings. Each can be overridden with an AUTOBOT_* environment variable (empty values are ignored).
+# Temperature and window can also be set per run with -t / -w, which take precedence over the environment.
+STATE_FILE = os.environ.get("AUTOBOT_STATE_FILE") or ".data/state.txt"
+MARKOV_FILE = os.environ.get("AUTOBOT_MARKOV_FILE") or ".data/markov.json"
+CORPUS_DIR = os.environ.get("AUTOBOT_CORPUS_DIR") or ".corpus"
+TEMPERATURE = 1.0  # AUTOBOT_TEMPERATURE, read by click below
+WINDOW = 3         # AUTOBOT_WINDOW, read by click below
 
 # Vocabulary.
 # Ascii characters [a-zA-Z0-9] and punctuation [.,!?;:()[]{}<>@#$%^&*+-=_~`'\"/\\|]
@@ -82,6 +85,7 @@ PREDICTOR = MarkovPredictor()
 
 @click.group()
 @click.option("--temperature", "-t", type=click.FloatRange(min=0), default=TEMPERATURE, show_default=True,
+              envvar="AUTOBOT_TEMPERATURE", show_envvar=True,
               help="Sampling temperature: below 1 is more predictable, above 1 more random, 0 always picks the top token.")
 @click.pass_context
 def cli(ctx, temperature):
@@ -92,6 +96,7 @@ def cli(ctx, temperature):
 def reset():
     """Resets the application state."""
     try:
+        os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
         with open(STATE_FILE, "w") as f:
             click.echo("State has been reset.")
     except Exception as e:
@@ -99,13 +104,15 @@ def reset():
         click.echo("An error occurred while resetting the state.")
 
 @cli.command()
-@click.option("--window", "-w", type=click.IntRange(min=1), default=3, show_default=True,
+@click.option("--window", "-w", type=click.IntRange(min=1), default=WINDOW, show_default=True,
+              envvar="AUTOBOT_WINDOW", show_envvar=True,
               help="Markov window size: how many preceding characters form the context.")
 @click.argument("files", nargs=-1, type=click.Path(exists=True, dir_okay=False, path_type=Path))
 def train(window, files):
-    """Trains a Markov model and writes it to .data/markov.json.
+    """Trains a Markov model and writes it to the model file.
 
-    Trains on every .txt file in .corpus unless FILES are given. Counts are stored
+    The model file is AUTOBOT_MARKOV_FILE (default .data/markov.json). Trains on
+    every .txt file in AUTOBOT_CORPUS_DIR (default .corpus) unless FILES are given. Counts are stored
     for every context length from 0 up to the window size, so a predictor can back
     off to a shorter context when a long one never appeared in training.
     """
@@ -136,7 +143,7 @@ def train(window, files):
 
     model = {"window": window, "sources": [str(p) for p in paths], "counts": counts}
     try:
-        os.makedirs(os.path.dirname(MARKOV_FILE), exist_ok=True)
+        os.makedirs(os.path.dirname(MARKOV_FILE) or ".", exist_ok=True)
         # Write to a temp file then swap it in, so a failed write never leaves a truncated model.
         tmp_file = MARKOV_FILE + ".tmp"
         with open(tmp_file, "w") as f:
@@ -155,13 +162,19 @@ def train(window, files):
 def generate(ctx):
     """Generates a new token and appends it to the state file."""
 
+    if not os.path.exists(MARKOV_FILE):
+        click.echo(f"No model found at {MARKOV_FILE}. Train one first:\n"
+                   f"  ./corpus fetch mark-twain_the-adventures-of-huckleberry-finn\n"
+                   f"  ./transformer train", err=True)
+        raise SystemExit(1)
+
     try:
         with open(STATE_FILE, "r") as f:
             state = f.read()
     except FileNotFoundError:
-        logger.warning("State file not found. Please set the state first.")
-        click.echo("State file not found. Please set the state first.")
-        return
+        # No text yet (e.g. a fresh clone): start from empty and create the file on write.
+        os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
+        state = ""
 
     try:
         probs = apply_temperature(PREDICTOR.predict(state), ctx.obj["temperature"])
@@ -184,7 +197,7 @@ def state():
             state = f.read()
             click.echo(f"{state}")
     except FileNotFoundError:
-        logger.warning("State file not found. Please set the state first.")
+        click.echo(f"No text yet ({STATE_FILE} does not exist). Run ./transformer generate.", err=True)
 
 if __name__ == "__main__":
     cli()

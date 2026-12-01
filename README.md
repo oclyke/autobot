@@ -6,7 +6,7 @@ last few with a Markov model trained on public-domain books from
 
 ## Setup
 
-Requires Python 3 and `git`.
+Requires Python 3.12 or newer (for numpy 2.5) and `git`.
 
 ```bash
 python3 -m venv .venv
@@ -92,6 +92,33 @@ sampling is:
 
 The default is 1.0, which samples straight from the trained counts.
 
+## Configuration
+
+Every setting can be set with an environment variable. Command-line flags
+(`-t`, `-w`) override the environment, and empty values are ignored.
+
+| Variable | Default | Used by |
+|---|---|---|
+| `AUTOBOT_TEMPERATURE` | `1.0` | `transformer generate` (same as `-t`) |
+| `AUTOBOT_WINDOW` | `3` | `transformer train` (same as `-w`) |
+| `AUTOBOT_MARKOV_FILE` | `.data/markov.json` | `train` writes it, `generate` reads it |
+| `AUTOBOT_STATE_FILE` | `.data/state.txt` | `generate`, `state`, `reset` |
+| `AUTOBOT_CORPUS_DIR` | `.corpus` | `corpus fetch` writes it, `train` reads it |
+| `LOGURU_LEVEL` | `DEBUG` | Log verbosity (`INFO` hides the per-character log) |
+
+For example, to keep several models side by side:
+
+```bash
+AUTOBOT_MARKOV_FILE=.data/w6.json ./transformer train -w 6
+AUTOBOT_MARKOV_FILE=.data/w6.json ./transformer generate
+```
+
+Or set them for the whole shell session:
+
+```bash
+export AUTOBOT_MARKOV_FILE=.data/w6.json AUTOBOT_TEMPERATURE=0.7 LOGURU_LEVEL=INFO
+```
+
 ## Files
 
 | Path | Contents |
@@ -101,3 +128,6 @@ The default is 1.0, which samples straight from the trained counts.
 | `.corpus/` | Cleaned book text, one `.txt` per book |
 | `.data/markov.json` | Trained model: `{"window", "sources", "counts": {context: {next_char: count}}}` |
 | `.data/state.txt` | The text generated so far |
+
+`.corpus/` and `.data/` are generated and git-ignored. A fresh clone starts
+without them, and the commands create them as needed.

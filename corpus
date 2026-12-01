@@ -8,6 +8,7 @@ matches the VOCAB in ./transformer; the only other character in the file is the
 newline that separates lines.
 """
 
+import os
 import subprocess
 import tempfile
 import unicodedata
@@ -18,7 +19,7 @@ from pathlib import Path
 import click
 from loguru import logger
 
-CORPUS_DIR = Path(".corpus")
+CORPUS_DIR = Path(os.environ.get("AUTOBOT_CORPUS_DIR") or ".corpus")  # --output-dir overrides this
 GITHUB_ORG = "https://github.com/standardebooks"
 
 XHTML = "{http://www.w3.org/1999/xhtml}"
