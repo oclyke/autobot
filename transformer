@@ -10,12 +10,14 @@ import click
 from loguru import logger
 
 # Settings. Each can be overridden with an AUTOBOT_* environment variable (empty values are ignored).
-# Temperature and window can also be set per run with -t / -w, which take precedence over the environment.
+# Temperature, window and model can also be set per run with -t / -w / -m, which take precedence over the environment.
 STATE_FILE = os.environ.get("AUTOBOT_STATE_FILE") or ".data/state.txt"
 MARKOV_FILE = os.environ.get("AUTOBOT_MARKOV_FILE") or ".data/markov.json"
 CORPUS_DIR = os.environ.get("AUTOBOT_CORPUS_DIR") or ".corpus"
+MLP_FILE = os.environ.get("AUTOBOT_MLP_FILE") or ".data/mlp.npz"
 TEMPERATURE = 1.0  # AUTOBOT_TEMPERATURE, read by click below
 WINDOW = 3         # AUTOBOT_WINDOW, read by click below
+MODELS = ("markov", "mlp")  # train: AUTOBOT_MODEL picks one or "all". generate: AUTOBOT_GENERATE_MODEL picks one.
 
 # Vocabulary.
 # Ascii characters [a-zA-Z0-9] and punctuation [.,!?;:()[]{}<>@#$%^&*+-=_~`'\"/\\|]
@@ -24,6 +26,15 @@ VOCAB = {chr(i): i for i in range(32, 127)}
 TOKENS = list(VOCAB)                          # position i <-> character
 INDEX = {t: i for i, t in enumerate(TOKENS)}  # character -> position
 RNG = np.random.default_rng()
+
+# MLP hyperparameters.
+MLP_WINDOW = 8     # characters of context
+MLP_EMBED = 24     # numbers in each character's embedding
+MLP_HIDDEN = 512   # hidden units
+MLP_STEPS = 30000  # training steps (one batch each)
+MLP_BATCH = 256    # windows per step
+MLP_LR = 0.1       # learning rate, divided by 10 for the last quarter of training
+MLP_VAL = 0.1      # fraction at the end of each book held out for validation
 
 class Predictor:
     def predict(self, state):
@@ -70,6 +81,29 @@ class MarkovPredictor(Predictor):
             counts[INDEX[ch]] = n
         return counts / counts.sum()
 
+class MLPPredictor(Predictor):
+    """Predicts the next token with the MLP in .data/mlp.npz."""
+
+    def __init__(self):
+        self.loaded = False
+
+    def load_predictor(self):
+        with np.load(MLP_FILE) as model:
+            self.window = int(model["window"])
+            self.params = {name: model[name] for name in ("C", "W1", "b1", "W2", "b2")}
+        self.loaded = True
+
+    def predict(self, state):
+        if not self.loaded:
+            self.load_predictor()
+
+        # The MLP needs exactly window characters: pad a short state on the left with spaces.
+        context = state[-self.window:].rjust(self.window)
+        # Characters outside VOCAB (e.g. a newline in a hand-written prompt) are read as spaces.
+        X = np.array([[INDEX.get(ch, INDEX[" "]) for ch in context]])
+        _, _, p = mlp_forward(self.params, X)
+        return p[0]
+
 def apply_temperature(probs, temperature):
     """Sharpens (T < 1) or flattens (T > 1) a distribution. T = 0 always picks the most likely token."""
     if temperature == 0:
@@ -80,8 +114,9 @@ def apply_temperature(probs, temperature):
     scaled = (probs / probs.max()) ** (1 / temperature)
     return scaled / scaled.sum()
 
-# Initialize the predictor
-PREDICTOR = MarkovPredictor()
+# Each model's predictor and the file it loads. Predictors load lazily, on the first predict().
+PREDICTORS = {"markov": MarkovPredictor, "mlp": MLPPredictor}
+MODEL_FILES = {"markov": MARKOV_FILE, "mlp": MLP_FILE}
 
 @click.group()
 @click.option("--temperature", "-t", type=click.FloatRange(min=0), default=TEMPERATURE, show_default=True,
@@ -103,70 +138,191 @@ def reset():
         logger.error(f"Failed to reset state: {e}")
         click.echo("An error occurred while resetting the state.")
 
+def load_corpus(paths):
+    """Returns each corpus file as one string of VOCAB characters. Books stay separate."""
+    texts = []
+    for path in paths:
+        # Paragraph breaks become spaces, since newline is not in VOCAB.
+        text = " ".join(path.read_text(encoding="ascii").splitlines())
+        texts.append("".join(ch for ch in text if ch in VOCAB))
+        logger.info(f"Loaded {len(texts[-1])} characters from {path}")
+    return texts
+
+def train_markov(texts, sources, window):
+    """Counts the next character for every context up to window characters long and writes MARKOV_FILE.
+
+    Counts are stored for every context length from 0 up to the window size, so a predictor
+    can back off to a shorter context when a long one never appeared in training.
+    """
+    # counts[context][next_char] = number of times next_char followed context.
+    counts = defaultdict(Counter)
+    for text in texts:
+        # Each book is counted separately so no context spans two books.
+        for i, ch in enumerate(text):
+            for k in range(min(window, i) + 1):
+                counts[text[i - k:i]][ch] += 1
+
+    model = {"window": window, "sources": sources, "counts": counts}
+    os.makedirs(os.path.dirname(MARKOV_FILE) or ".", exist_ok=True)
+    # Write to a temp file then swap it in, so a failed write never leaves a truncated model.
+    tmp_file = MARKOV_FILE + ".tmp"
+    with open(tmp_file, "w") as f:
+        json.dump(model, f, separators=(",", ":"))
+    os.replace(tmp_file, MARKOV_FILE)
+    click.echo(f"markov: window={window}, {len(counts)} contexts written to {MARKOV_FILE}.")
+
+
+
+def mlp_windows(ids, k):
+    """Cuts a sequence of token ids into contexts X (every run of k ids) and targets Y (the id after each)."""
+    starts = np.arange(len(ids) - k)            # you can get (len(ids) - k) training scenarios out of a text of len(ids), for window length k
+    X = ids[starts[:, None] + np.arange(k)]     # this np operation broadcasts the starts across k columns, each adding 0..k repsectively. these are the contexts for each answer (in indices into ids)
+    Y = ids[starts + k]                         # the index of each answer is given by the starting index plus the window width
+    return X, Y
+
+def mlp_forward(params, X):
+    """Runs the MLP on a batch of contexts X (batch x window). Returns (inputs, hidden, probabilities)."""
+    E = params["C"][X].reshape(len(X), -1)        # look up each character's embedding and join them
+    h = np.tanh(E @ params["W1"] + params["b1"])   # hidden layer ([W]eights and [b]iases)
+    logits = h @ params["W2"] + params["b2"]       # one score per token
+    logits -= logits.max(axis=1, keepdims=True)    # keeps exp() from overflowing; doesn't change softmax
+    p = np.exp(logits)
+    return E, h, p / p.sum(axis=1, keepdims=True)
+
+def mlp_loss(params, X, Y, chunk=8192):
+    """Average cross-entropy: how surprised the model is by the real next characters. Lower is better."""
+    total = 0.0
+    for i in range(0, len(X), chunk):
+        _, _, p = mlp_forward(params, X[i:i + chunk])
+        total -= np.log(p[np.arange(len(p)), Y[i:i + chunk]]).sum()
+    return total / len(X)
+
+def train_mlp(texts, sources):
+    """Trains the MLP on windows of MLP_WINDOW characters and writes MLP_FILE."""
+    k, d, H, V = MLP_WINDOW, MLP_EMBED, MLP_HIDDEN, len(TOKENS)
+
+    # Turn each book into token ids, hold out its end for validation, and cut both parts into windows.
+    # Books are cut separately so no window spans two books.
+    train_parts, val_parts = [], []
+    for text in texts:
+        ids = np.array([INDEX[ch] for ch in text])
+        split = int(len(ids) * (1 - MLP_VAL))
+        train_parts.append(mlp_windows(ids[:split], k))
+        val_parts.append(mlp_windows(ids[split:], k))
+    Xtr = np.concatenate([X for X, _ in train_parts])
+    Ytr = np.concatenate([Y for _, Y in train_parts])
+    Xva = np.concatenate([X for X, _ in val_parts])
+    Yva = np.concatenate([Y for _, Y in val_parts])
+
+    # Random starting weights, scaled so the hidden layer starts in tanh's useful range
+    # and the first predictions are close to uniform.
+    params = {
+        "C": RNG.normal(0, 1, (V, d)),
+        "W1": RNG.normal(0, 1, (k * d, H)) / np.sqrt(k * d),
+        "b1": np.zeros(H),
+        "W2": RNG.normal(0, 1, (H, V)) / np.sqrt(H) * 0.1,
+        "b2": np.zeros(V),
+    }
+
+    for step in range(MLP_STEPS):
+        batch = RNG.integers(0, len(Xtr), MLP_BATCH)
+        X, Y = Xtr[batch], Ytr[batch]
+
+        # Forward pass.
+        E, h, p = mlp_forward(params, X)
+
+        # Backward pass: the gradient of the loss with respect to every parameter.
+        dlogits = p.copy()
+        dlogits[np.arange(len(Y)), Y] -= 1                # softmax + cross-entropy together: p - onehot
+        dlogits /= len(Y)
+        grads = {"W2": h.T @ dlogits, "b2": dlogits.sum(axis=0)}
+        dpre = (dlogits @ params["W2"].T) * (1 - h ** 2)  # back through tanh
+        grads["W1"] = E.T @ dpre
+        grads["b1"] = dpre.sum(axis=0)
+        dE = (dpre @ params["W1"].T).reshape(len(X), k, d)
+        grads["C"] = np.zeros_like(params["C"])
+        np.add.at(grads["C"], X, dE)                      # not C[X] += dE: repeated characters must all count
+
+        # Update: move every parameter a small step downhill.
+        lr = MLP_LR if step < MLP_STEPS * 3 // 4 else MLP_LR / 10
+        for name in params:
+            params[name] -= lr * grads[name]
+
+        if step % 5000 == 0:
+            click.echo(f"mlp: step {step}/{MLP_STEPS}, validation loss {mlp_loss(params, Xva, Yva):.3f}")
+
+    val_loss = mlp_loss(params, Xva, Yva)
+    os.makedirs(os.path.dirname(MLP_FILE) or ".", exist_ok=True)
+    # Write to a temp file then swap it in. Pass a file object: given a filename, np.savez appends ".npz".
+    tmp_file = MLP_FILE + ".tmp"
+    with open(tmp_file, "wb") as f:
+        np.savez(f, window=k, val_loss=val_loss, sources=np.array(sources), **params)
+    os.replace(tmp_file, MLP_FILE)
+    click.echo(f"mlp: window={k}, validation loss {val_loss:.3f}, written to {MLP_FILE}.")
+
+
 @cli.command()
+@click.option("--model", "-m", type=click.Choice(MODELS + ("all",)), default="all", show_default=True,
+              envvar="AUTOBOT_MODEL", show_envvar=True,
+              help="Which model to train.")
 @click.option("--window", "-w", type=click.IntRange(min=1), default=WINDOW, show_default=True,
               envvar="AUTOBOT_WINDOW", show_envvar=True,
               help="Markov window size: how many preceding characters form the context.")
 @click.argument("files", nargs=-1, type=click.Path(exists=True, dir_okay=False, path_type=Path))
-def train(window, files):
-    """Trains a Markov model and writes it to the model file.
+def train(model, window, files):
+    """Trains models on the corpus and writes each to its model file.
 
-    The model file is AUTOBOT_MARKOV_FILE (default .data/markov.json). Trains on
-    every .txt file in AUTOBOT_CORPUS_DIR (default .corpus) unless FILES are given. Counts are stored
-    for every context length from 0 up to the window size, so a predictor can back
-    off to a shorter context when a long one never appeared in training.
+    Trains on every .txt file in AUTOBOT_CORPUS_DIR (default .corpus) unless FILES
+    are given. The Markov model is written to AUTOBOT_MARKOV_FILE (default
+    .data/markov.json) and the MLP to AUTOBOT_MLP_FILE (default .data/mlp.npz).
     """
     paths = list(files) or sorted(Path(CORPUS_DIR).glob("*.txt"))
     if not paths:
-        logger.warning(f"No corpus files found in {CORPUS_DIR}.")
-        click.echo(f"No corpus files found in {CORPUS_DIR}. Run ./corpus fetch first.")
-        return
+        click.echo(f"No corpus files found in {CORPUS_DIR}. Run ./corpus fetch first.", err=True)
+        raise SystemExit(1)
 
-    # counts[context][next_char] = number of times next_char followed context.
-    counts = defaultdict(Counter)
-    total = 0
     try:
-        for path in paths:
-            # Paragraph breaks become spaces, since newline is not in VOCAB.
-            text = " ".join(path.read_text(encoding="ascii").splitlines())
-            text = "".join(ch for ch in text if ch in VOCAB)
-            # Each book is trained separately so no context spans two books.
-            for i, ch in enumerate(text):
-                for k in range(min(window, i) + 1):
-                    counts[text[i - k:i]][ch] += 1
-            total += len(text)
-            logger.info(f"Counted {len(text)} characters from {path}")
+        texts = load_corpus(paths)
     except Exception as e:
         logger.error(f"Failed to read corpus: {e}")
-        click.echo("An error occurred while reading the corpus.")
-        return
+        click.echo("An error occurred while reading the corpus.", err=True)
+        raise SystemExit(1)
+    click.echo(f"Training on {sum(len(t) for t in texts)} characters from {len(paths)} file(s).")
 
-    model = {"window": window, "sources": [str(p) for p in paths], "counts": counts}
-    try:
-        os.makedirs(os.path.dirname(MARKOV_FILE) or ".", exist_ok=True)
-        # Write to a temp file then swap it in, so a failed write never leaves a truncated model.
-        tmp_file = MARKOV_FILE + ".tmp"
-        with open(tmp_file, "w") as f:
-            json.dump(model, f, separators=(",", ":"))
-        os.replace(tmp_file, MARKOV_FILE)
-    except Exception as e:
-        logger.error(f"Failed to write model: {e}")
-        click.echo("An error occurred while writing the model.")
-        return
+    sources = [str(p) for p in paths]
+    failed = []
+    for name in (MODELS if model == "all" else (model,)):
+        try:
+            if name == "markov":
+                train_markov(texts, sources, window)
+            elif name == "mlp":
+                train_mlp(texts, sources)
+        except Exception as e:
+            # Keep going so one broken model doesn't stop the others from training.
+            logger.error(f"Failed to train {name} model: {e}")
+            failed.append(name)
 
-    click.echo(f"Trained window={window} model on {total} characters from {len(paths)} file(s): "
-               f"{len(counts)} contexts written to {MARKOV_FILE}.")
+    if failed:
+        click.echo(f"Failed to train: {', '.join(failed)}.", err=True)
+        raise SystemExit(1)
 
 @cli.command()
+@click.option("--model", "-m", type=click.Choice(MODELS), default="mlp", show_default=True,
+              envvar="AUTOBOT_GENERATE_MODEL", show_envvar=True,
+              help="Which model predicts the next token.")
+@click.option("--count", "-n", type=click.IntRange(min=1), default=1, show_default=True,
+              help="How many tokens to generate.")
 @click.pass_context
-def generate(ctx):
-    """Generates a new token and appends it to the state file."""
+def generate(ctx, model, count):
+    """Generates tokens and appends them to the state file."""
 
-    if not os.path.exists(MARKOV_FILE):
-        click.echo(f"No model found at {MARKOV_FILE}. Train one first:\n"
+    model_file = MODEL_FILES[model]
+    if not os.path.exists(model_file):
+        click.echo(f"No {model} model found at {model_file}. Train one first:\n"
                    f"  ./corpus fetch mark-twain_the-adventures-of-huckleberry-finn\n"
-                   f"  ./transformer train", err=True)
+                   f"  ./transformer train -m {model}", err=True)
         raise SystemExit(1)
+    predictor = PREDICTORS[model]()
 
     try:
         with open(STATE_FILE, "r") as f:
@@ -177,14 +333,16 @@ def generate(ctx):
         state = ""
 
     try:
-        probs = apply_temperature(PREDICTOR.predict(state), ctx.obj["temperature"])
-        token = RNG.choice(TOKENS, p=probs)
+        tokens = []
+        for _ in range(count):
+            probs = apply_temperature(predictor.predict(state), ctx.obj["temperature"])
+            token = str(RNG.choice(TOKENS, p=probs))
+            tokens.append(token)
+            state += token  # each prediction sees the tokens generated before it
         with open(STATE_FILE, "a") as f:
-            f.write(token)
-        logger.debug(f"Generated token: {token}")
-        with open(STATE_FILE, "r") as f:
-            text = f.read()
-            click.echo(text)
+            f.write("".join(tokens))
+        logger.debug(f"Generated {count} token(s) with {model}: {''.join(tokens)!r}")
+        click.echo(state)
     except Exception as e:
         logger.error(f"Failed to generate token: {e}")
         click.echo("An error occurred while generating a token.")
