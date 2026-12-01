@@ -1,0 +1,193 @@
+#! /usr/bin/env python3
+
+"""Builds plain-text training corpora from Standard Ebooks source repositories.
+
+Each book is written to .corpus/<repo-name>.txt with one paragraph (or verse
+line) per line. Every character on a line is printable ASCII (0x20-0x7E), which
+matches the VOCAB in ./transformer; the only other character in the file is the
+newline that separates lines.
+"""
+
+import subprocess
+import tempfile
+import unicodedata
+import xml.etree.ElementTree as ET
+from collections import Counter
+from pathlib import Path
+
+import click
+from loguru import logger
+
+CORPUS_DIR = Path(".corpus")
+GITHUB_ORG = "https://github.com/standardebooks"
+
+XHTML = "{http://www.w3.org/1999/xhtml}"
+OPF = "{http://www.idpf.org/2007/opf}"
+EPUB_TYPE = "{http://www.idpf.org/2007/ops}type"
+
+# Sections that are Standard Ebooks boilerplate rather than the book itself (matched against epub:type).
+SKIP_SECTIONS = {"titlepage", "halftitlepage", "imprint", "colophon", "copyright-page", "endnotes", "loi", "toc"}
+
+# Inline elements whose text is never prose (matched against epub:type). Noterefs are footnote numbers.
+SKIP_INLINE = {"noteref"}
+
+# Elements that start a new line in the output. Text is gathered from the innermost of these.
+BLOCK_TAGS = {
+    "address", "article", "aside", "blockquote", "body", "dd", "div", "dl", "dt", "figcaption", "figure",
+    "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "li", "ol", "p", "pre", "section",
+    "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+}
+
+# Characters that need an explicit ASCII stand-in. Anything not handled here is passed through NFKD
+# decomposition (which strips accents: é -> e), and whatever is still outside ASCII after that is dropped.
+REPLACEMENTS = str.maketrans({
+    # Quotes and primes.
+    "‘": "'", "’": "'", "‚": "'", "‛": "'", "′": "'",
+    "“": '"', "”": '"', "„": '"', "‟": '"', "″": '"',
+    # Dashes and hyphens.
+    "—": "--", "―": "--", "⸺": "----", "⸻": "------",
+    "‐": "-", "‑": "-", "‒": "-", "–": "-", "−": "-",
+    # Spaces. Hair spaces only separate adjacent quote marks in SE texts, so they are dropped.
+    " ": " ", " ": " ", " ": " ", " ": "",
+    # Invisible characters. SE wraps em dashes in word joiners.
+    "⁠": "", "​": "", "­": "", "﻿": "",
+    # Letters that NFKD does not decompose.
+    "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ß": "ss",
+    "ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "ð": "d", "Ð": "D",
+    "þ": "th", "Þ": "Th",
+    # Symbols.
+    "…": "...", "⁄": "/", "×": "x", "£": "L", "•": "*", "·": ".",
+})
+
+
+def local_name(element):
+    return element.tag.rpartition("}")[2]
+
+
+def epub_types(element):
+    return set(element.get(EPUB_TYPE, "").split())
+
+
+def to_ascii(text, dropped):
+    """Maps text onto printable ASCII, tallying characters that had to be dropped."""
+    text = unicodedata.normalize("NFKD", text.translate(REPLACEMENTS))
+    out = []
+    for ch in text:
+        if 32 <= ord(ch) <= 126 or ch in "\n\t":
+            out.append(ch)
+        elif not unicodedata.combining(ch):  # Combining accents are expected leftovers of NFKD.
+            dropped[ch] += 1
+    return "".join(out)
+
+
+def inline_text(element):
+    """Returns the text inside element, rendering <br/> as a newline and skipping non-prose inlines."""
+    parts = [element.text or ""]
+    for child in element:
+        if local_name(child) == "br":
+            parts.append("\n")
+        elif not (epub_types(child) & SKIP_INLINE):
+            parts.append(inline_text(child))
+        parts.append(child.tail or "")
+    return "".join(parts)
+
+
+def blocks(element):
+    """Yields the raw text of each innermost block element under element, in document order."""
+    if epub_types(element) & SKIP_SECTIONS:
+        return
+    children = list(element)
+    if local_name(element) in BLOCK_TAGS and not any(local_name(c) in BLOCK_TAGS for c in element.iter() if c is not element):
+        yield inline_text(element)
+        return
+    for child in children:
+        yield from blocks(child)
+
+
+def spine_files(repo):
+    """Returns the book's XHTML files in reading order, as listed in the content.opf spine."""
+    opf_path = repo / "src" / "epub" / "content.opf"
+    opf = ET.parse(opf_path).getroot()
+    manifest = {item.get("id"): item.get("href") for item in opf.iter(f"{OPF}item")}
+    return [opf_path.parent / manifest[ref.get("idref")] for ref in opf.iter(f"{OPF}itemref")]
+
+
+def extract_book(repo, dropped):
+    """Returns the book's text as a list of normalized ASCII lines."""
+    lines = []
+    for path in spine_files(repo):
+        body = ET.parse(path).getroot().find(f"{XHTML}body")
+        for raw in blocks(body):
+            for segment in to_ascii(raw, dropped).split("\n"):
+                line = " ".join(segment.split())  # Collapse source indentation and runs of spaces.
+                if line:
+                    lines.append(line)
+    return lines
+
+
+def resolve_repo(repo):
+    """Accepts a git URL (https or ssh) or a bare Standard Ebooks repo name. Returns (url, name)."""
+    if "://" in repo or repo.startswith("git@"):
+        url = repo
+    else:
+        url = f"{GITHUB_ORG}/{repo}.git"
+    name = url.rstrip("/").rpartition("/")[2].removesuffix(".git")
+    return url, name
+
+
+def clone(url, dest):
+    result = subprocess.run(
+        ["git", "clone", "--depth", "1", "--quiet", url, str(dest)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"git clone exited with {result.returncode}")
+
+
+@click.group()
+def cli():
+    """Training corpus tools."""
+    pass
+
+
+@cli.command()
+@click.argument("repos", nargs=-1, required=True)
+@click.option("--output-dir", type=click.Path(file_okay=False, path_type=Path), default=CORPUS_DIR, show_default=True)
+def fetch(repos, output_dir):
+    """Downloads Standard Ebooks repos and writes each book as ASCII text.
+
+    REPOS are git URLs, e.g. git@github.com:standardebooks/mark-twain_the-adventures-of-huckleberry-finn.git,
+    or bare repo names, e.g. mark-twain_the-adventures-of-huckleberry-finn (fetched over https).
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    failures = 0
+
+    for repo in repos:
+        url, name = resolve_repo(repo)
+        dropped = Counter()
+        try:
+            with tempfile.TemporaryDirectory(prefix="corpus-") as tmp:
+                logger.info(f"Cloning {url}")
+                clone(url, Path(tmp) / name)
+                lines = extract_book(Path(tmp) / name, dropped)
+        except Exception as e:
+            logger.error(f"Failed to build corpus from {url}: {e}")
+            failures += 1
+            continue
+
+        out_path = output_dir / f"{name}.txt"
+        out_path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        chars = sum(len(line) for line in lines)
+        click.echo(f"Wrote {out_path} ({len(lines)} lines, {chars} characters)")
+
+        if dropped:
+            summary = ", ".join(f"U+{ord(ch):04X} {unicodedata.name(ch, '?')} x{n}" for ch, n in dropped.most_common())
+            logger.warning(f"Dropped characters with no ASCII mapping: {summary}")
+
+    if failures:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    cli()

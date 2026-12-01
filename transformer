@@ -1,0 +1,190 @@
+#! /usr/bin/env python3
+
+import json
+import os
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import numpy as np
+import click
+from loguru import logger
+
+STATE_FILE = ".data/state.txt"
+MARKOV_FILE = ".data/markov.json"
+CORPUS_DIR = ".corpus"
+TEMPERATURE = 1.0
+
+# Vocabulary.
+# Ascii characters [a-zA-Z0-9] and punctuation [.,!?;:()[]{}<>@#$%^&*+-=_~`'\"/\\|]
+# IDs are the ascii values of the tokens.
+VOCAB = {chr(i): i for i in range(32, 127)}
+TOKENS = list(VOCAB)                          # position i <-> character
+INDEX = {t: i for i, t in enumerate(TOKENS)}  # character -> position
+RNG = np.random.default_rng()
+
+class Predictor:
+    def predict(self, state):
+        """Returns a numpy array of next-token probabilities, in TOKENS order."""
+        raise NotImplementedError("This method should be implemented by subclasses.")
+
+class UniformPredictor(Predictor):
+    """Predicts the next token with uniform probabilities."""
+
+    def __init__(self):
+        self.PROBABILITIES = np.full(len(TOKENS), 1 / len(TOKENS))
+
+    def predict(self, state):
+        """Returns uniform probabilities for all tokens."""
+        return self.PROBABILITIES
+    
+class MarkovPredictor(Predictor):
+    """Predicts the next token from counts in .data/markov.json, backing off to shorter contexts."""
+
+    def __init__(self):
+        self.loaded = False
+
+    def load_predictor(self):
+        with open(MARKOV_FILE, "r") as f:
+            model = json.load(f)
+        self.window = model["window"]
+        self.counts = model["counts"]
+        self.loaded = True
+
+    def predict(self, state):
+        if not self.loaded:
+            self.load_predictor()
+
+        # Back off from the longest context to the empty one, which always exists.
+        k = min(self.window, len(state))
+        for i in range(k, -1, -1):
+            ctx = state[len(state) - i:]
+            if ctx in self.counts:
+                break
+
+        # Spread the sparse counts into a dense array in TOKENS order.
+        counts = np.zeros(len(TOKENS))
+        for ch, n in self.counts[ctx].items():
+            counts[INDEX[ch]] = n
+        return counts / counts.sum()
+
+def apply_temperature(probs, temperature):
+    """Sharpens (T < 1) or flattens (T > 1) a distribution. T = 0 always picks the most likely token."""
+    if temperature == 0:
+        greedy = np.zeros_like(probs)
+        greedy[np.argmax(probs)] = 1.0
+        return greedy
+    # Dividing by the max first keeps small temperatures from underflowing to all zeros.
+    scaled = (probs / probs.max()) ** (1 / temperature)
+    return scaled / scaled.sum()
+
+# Initialize the predictor
+PREDICTOR = MarkovPredictor()
+
+@click.group()
+@click.option("--temperature", "-t", type=click.FloatRange(min=0), default=TEMPERATURE, show_default=True,
+              help="Sampling temperature: below 1 is more predictable, above 1 more random, 0 always picks the top token.")
+@click.pass_context
+def cli(ctx, temperature):
+    """Toy transformer."""
+    ctx.obj = {"temperature": temperature}
+
+@cli.command()
+def reset():
+    """Resets the application state."""
+    try:
+        with open(STATE_FILE, "w") as f:
+            click.echo("State has been reset.")
+    except Exception as e:
+        logger.error(f"Failed to reset state: {e}")
+        click.echo("An error occurred while resetting the state.")
+
+@cli.command()
+@click.option("--window", "-w", type=click.IntRange(min=1), default=3, show_default=True,
+              help="Markov window size: how many preceding characters form the context.")
+@click.argument("files", nargs=-1, type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def train(window, files):
+    """Trains a Markov model and writes it to .data/markov.json.
+
+    Trains on every .txt file in .corpus unless FILES are given. Counts are stored
+    for every context length from 0 up to the window size, so a predictor can back
+    off to a shorter context when a long one never appeared in training.
+    """
+    paths = list(files) or sorted(Path(CORPUS_DIR).glob("*.txt"))
+    if not paths:
+        logger.warning(f"No corpus files found in {CORPUS_DIR}.")
+        click.echo(f"No corpus files found in {CORPUS_DIR}. Run ./corpus fetch first.")
+        return
+
+    # counts[context][next_char] = number of times next_char followed context.
+    counts = defaultdict(Counter)
+    total = 0
+    try:
+        for path in paths:
+            # Paragraph breaks become spaces, since newline is not in VOCAB.
+            text = " ".join(path.read_text(encoding="ascii").splitlines())
+            text = "".join(ch for ch in text if ch in VOCAB)
+            # Each book is trained separately so no context spans two books.
+            for i, ch in enumerate(text):
+                for k in range(min(window, i) + 1):
+                    counts[text[i - k:i]][ch] += 1
+            total += len(text)
+            logger.info(f"Counted {len(text)} characters from {path}")
+    except Exception as e:
+        logger.error(f"Failed to read corpus: {e}")
+        click.echo("An error occurred while reading the corpus.")
+        return
+
+    model = {"window": window, "sources": [str(p) for p in paths], "counts": counts}
+    try:
+        os.makedirs(os.path.dirname(MARKOV_FILE), exist_ok=True)
+        # Write to a temp file then swap it in, so a failed write never leaves a truncated model.
+        tmp_file = MARKOV_FILE + ".tmp"
+        with open(tmp_file, "w") as f:
+            json.dump(model, f, separators=(",", ":"))
+        os.replace(tmp_file, MARKOV_FILE)
+    except Exception as e:
+        logger.error(f"Failed to write model: {e}")
+        click.echo("An error occurred while writing the model.")
+        return
+
+    click.echo(f"Trained window={window} model on {total} characters from {len(paths)} file(s): "
+               f"{len(counts)} contexts written to {MARKOV_FILE}.")
+
+@cli.command()
+@click.pass_context
+def generate(ctx):
+    """Generates a new token and appends it to the state file."""
+
+    try:
+        with open(STATE_FILE, "r") as f:
+            state = f.read()
+    except FileNotFoundError:
+        logger.warning("State file not found. Please set the state first.")
+        click.echo("State file not found. Please set the state first.")
+        return
+
+    try:
+        probs = apply_temperature(PREDICTOR.predict(state), ctx.obj["temperature"])
+        token = RNG.choice(TOKENS, p=probs)
+        with open(STATE_FILE, "a") as f:
+            f.write(token)
+        logger.debug(f"Generated token: {token}")
+        with open(STATE_FILE, "r") as f:
+            text = f.read()
+            click.echo(text)
+    except Exception as e:
+        logger.error(f"Failed to generate token: {e}")
+        click.echo("An error occurred while generating a token.")
+
+@cli.command()
+def state():
+    """Prints the current state of the application."""
+    try:
+        with open(STATE_FILE, "r") as f:
+            state = f.read()
+            click.echo(f"{state}")
+    except FileNotFoundError:
+        logger.warning("State file not found. Please set the state first.")
+
+if __name__ == "__main__":
+    cli()
