@@ -128,12 +128,17 @@ def cli(ctx, temperature):
     ctx.obj = {"temperature": temperature}
 
 @cli.command()
-def reset():
-    """Resets the application state."""
+@click.argument("text", required=False, default="")
+def reset(text):
+    """Resets the application state, optionally starting it with TEXT.
+
+    Quote TEXT to include spaces, e.g. ./transformer reset 'Tom Sawyer '
+    """
     try:
         os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
         with open(STATE_FILE, "w") as f:
-            click.echo("State has been reset.")
+            f.write(text)
+        click.echo(f"State has been reset to {text!r}." if text else "State has been reset.")
     except Exception as e:
         logger.error(f"Failed to reset state: {e}")
         click.echo("An error occurred while resetting the state.")

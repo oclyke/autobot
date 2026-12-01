@@ -80,10 +80,10 @@ and prints the text so far.
 ./transformer state                  # print the text so far
 ```
 
-To start from a prompt, write it to the state file:
+To start from a prompt, pass it to `reset`. Quote it to keep spaces:
 
 ```bash
-printf 'Tom Sawyer ' > .data/state.txt
+./transformer reset 'Tom Sawyer '
 ./transformer generate -n 100
 ```
 
