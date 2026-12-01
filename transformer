@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -15,9 +16,12 @@ STATE_FILE = os.environ.get("AUTOBOT_STATE_FILE") or ".data/state.txt"
 MARKOV_FILE = os.environ.get("AUTOBOT_MARKOV_FILE") or ".data/markov.json"
 CORPUS_DIR = os.environ.get("AUTOBOT_CORPUS_DIR") or ".corpus"
 MLP_FILE = os.environ.get("AUTOBOT_MLP_FILE") or ".data/mlp.npz"
+TORCH_FILE = os.environ.get("AUTOBOT_TORCH_FILE") or ".data/mlp_torch.npz"
+# e.g. "cuda" or "cpu". Empty: train on cuda when available, generate with numpy.
+TORCH_DEVICE = os.environ.get("AUTOBOT_TORCH_DEVICE") or ""
 TEMPERATURE = 1.0  # AUTOBOT_TEMPERATURE, read by click below
 WINDOW = 3         # AUTOBOT_WINDOW, read by click below
-MODELS = ("markov", "mlp")  # train: AUTOBOT_MODEL picks one or "all". generate: AUTOBOT_GENERATE_MODEL picks one.
+MODELS = ("markov", "mlp", "torch")  # train: AUTOBOT_MODEL picks one or "all". generate: AUTOBOT_GENERATE_MODEL picks one.
 
 # Vocabulary.
 # Ascii characters [a-zA-Z0-9] and punctuation [.,!?;:()[]{}<>@#$%^&*+-=_~`'\"/\\|]
@@ -82,13 +86,17 @@ class MarkovPredictor(Predictor):
         return counts / counts.sum()
 
 class MLPPredictor(Predictor):
-    """Predicts the next token with the MLP in .data/mlp.npz."""
+    """Predicts the next token with numpy, using MLP weights from path (default .data/mlp.npz).
 
-    def __init__(self):
+    Works with weights from either train_mlp or train_torch, since both save the same format.
+    """
+
+    def __init__(self, path=MLP_FILE):
+        self.path = path
         self.loaded = False
 
     def load_predictor(self):
-        with np.load(MLP_FILE) as model:
+        with np.load(self.path) as model:
             self.window = int(model["window"])
             self.params = {name: model[name] for name in ("C", "W1", "b1", "W2", "b2")}
         self.loaded = True
@@ -104,6 +112,38 @@ class MLPPredictor(Predictor):
         _, _, p = mlp_forward(self.params, X)
         return p[0]
 
+class TorchPredictor(Predictor):
+    """Predicts the next token with PyTorch, using the weights in .data/mlp_torch.npz, on TORCH_DEVICE.
+
+    generate only uses this when AUTOBOT_TORCH_DEVICE is set; see torch_predictor.
+    """
+
+    def __init__(self):
+        self.loaded = False
+
+    def load_predictor(self):
+        import torch
+        self.torch = torch
+        self.device = torch_device()
+        with np.load(TORCH_FILE) as model:
+            self.window = int(model["window"])
+            self.params = {name: torch.from_numpy(model[name]).to(self.device)
+                           for name in ("C", "W1", "b1", "W2", "b2")}
+        self.loaded = True
+
+    def predict(self, state):
+        if not self.loaded:
+            self.load_predictor()
+
+        # Same context handling as MLPPredictor.
+        context = state[-self.window:].rjust(self.window)
+        X = self.torch.tensor([[INDEX.get(ch, INDEX[" "]) for ch in context]], device=self.device)
+        with self.torch.no_grad():
+            p = self.torch.softmax(torch_forward(self.params, X), dim=1)[0]
+        # Back to numpy, in float64 so the probabilities sum to 1 as precisely as the other predictors'.
+        p = p.cpu().numpy().astype(np.float64)
+        return p / p.sum()
+
 def apply_temperature(probs, temperature):
     """Sharpens (T < 1) or flattens (T > 1) a distribution. T = 0 always picks the most likely token."""
     if temperature == 0:
@@ -115,8 +155,16 @@ def apply_temperature(probs, temperature):
     return scaled / scaled.sum()
 
 # Each model's predictor and the file it loads. Predictors load lazily, on the first predict().
-PREDICTORS = {"markov": MarkovPredictor, "mlp": MLPPredictor}
-MODEL_FILES = {"markov": MARKOV_FILE, "mlp": MLP_FILE}
+def torch_predictor():
+    """Predictor for generate -m torch.
+
+    By default this runs the torch-trained weights in numpy, which is faster for generating one
+    character at a time than starting torch and CUDA. Setting AUTOBOT_TORCH_DEVICE runs them in torch on that device.
+    """
+    return TorchPredictor() if TORCH_DEVICE else MLPPredictor(TORCH_FILE)
+
+PREDICTORS = {"markov": MarkovPredictor, "mlp": MLPPredictor, "torch": torch_predictor}
+MODEL_FILES = {"markov": MARKOV_FILE, "mlp": MLP_FILE, "torch": TORCH_FILE}
 
 @click.group()
 @click.option("--temperature", "-t", type=click.FloatRange(min=0), default=TEMPERATURE, show_default=True,
@@ -202,10 +250,8 @@ def mlp_loss(params, X, Y, chunk=8192):
         total -= np.log(p[np.arange(len(p)), Y[i:i + chunk]]).sum()
     return total / len(X)
 
-def train_mlp(texts, sources):
-    """Trains the MLP on windows of MLP_WINDOW characters and writes MLP_FILE."""
-    k, d, H, V = MLP_WINDOW, MLP_EMBED, MLP_HIDDEN, len(TOKENS)
-
+def mlp_dataset(texts, k):
+    """Returns (Xtr, Ytr, Xva, Yva): windows of k token ids and the id after each, for training and validation."""
     # Turn each book into token ids, hold out its end for validation, and cut both parts into windows.
     # Books are cut separately so no window spans two books.
     train_parts, val_parts = [], []
@@ -218,6 +264,21 @@ def train_mlp(texts, sources):
     Ytr = np.concatenate([Y for _, Y in train_parts])
     Xva = np.concatenate([X for X, _ in val_parts])
     Yva = np.concatenate([Y for _, Y in val_parts])
+    return Xtr, Ytr, Xva, Yva
+
+def save_mlp(path, window, val_loss, sources, params):
+    """Writes MLP weights (numpy arrays) and metadata to an .npz file."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    # Write to a temp file then swap it in. Pass a file object: given a filename, np.savez appends ".npz".
+    tmp_file = path + ".tmp"
+    with open(tmp_file, "wb") as f:
+        np.savez(f, window=window, val_loss=val_loss, sources=np.array(sources), **params)
+    os.replace(tmp_file, path)
+
+def train_mlp(texts, sources):
+    """Trains the MLP on windows of MLP_WINDOW characters and writes MLP_FILE."""
+    k, d, H, V = MLP_WINDOW, MLP_EMBED, MLP_HIDDEN, len(TOKENS)
+    Xtr, Ytr, Xva, Yva = mlp_dataset(texts, k)
 
     # Random starting weights, scaled so the hidden layer starts in tanh's useful range
     # and the first predictions are close to uniform.
@@ -257,13 +318,71 @@ def train_mlp(texts, sources):
             click.echo(f"mlp: step {step}/{MLP_STEPS}, validation loss {mlp_loss(params, Xva, Yva):.3f}")
 
     val_loss = mlp_loss(params, Xva, Yva)
-    os.makedirs(os.path.dirname(MLP_FILE) or ".", exist_ok=True)
-    # Write to a temp file then swap it in. Pass a file object: given a filename, np.savez appends ".npz".
-    tmp_file = MLP_FILE + ".tmp"
-    with open(tmp_file, "wb") as f:
-        np.savez(f, window=k, val_loss=val_loss, sources=np.array(sources), **params)
-    os.replace(tmp_file, MLP_FILE)
+    save_mlp(MLP_FILE, k, val_loss, sources, params)
     click.echo(f"mlp: window={k}, validation loss {val_loss:.3f}, written to {MLP_FILE}.")
+
+def torch_device():
+    """Returns the torch device to use: AUTOBOT_TORCH_DEVICE if set, else the GPU when there is one."""
+    import torch
+    if TORCH_DEVICE:
+        return torch.device(TORCH_DEVICE)
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+def torch_forward(params, X):
+    """The same network as mlp_forward, on torch tensors. Returns logits (softmax is left to the caller)."""
+    E = params["C"][X].reshape(len(X), -1)          # look up each character's embedding and join them
+    h = (E @ params["W1"] + params["b1"]).tanh()     # hidden layer
+    return h @ params["W2"] + params["b2"]           # one score per token
+
+def train_torch(texts, sources):
+    """Trains the same MLP as train_mlp with PyTorch (on the GPU when there is one) and writes TORCH_FILE.
+
+    Same shapes, starting weights, batch size, learning-rate schedule and loss as train_mlp. The difference
+    is that autograd computes the gradients that train_mlp works out by hand.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    device = torch_device()
+    k, d, H, V = MLP_WINDOW, MLP_EMBED, MLP_HIDDEN, len(TOKENS)
+    # Move the whole dataset to the device once, so batches never cross between CPU and GPU.
+    Xtr, Ytr, Xva, Yva = (torch.from_numpy(a).to(device) for a in mlp_dataset(texts, k))
+
+    params = {
+        "C": torch.randn(V, d, device=device),
+        "W1": torch.randn(k * d, H, device=device) / (k * d) ** 0.5,
+        "b1": torch.zeros(H, device=device),
+        "W2": torch.randn(H, V, device=device) / H ** 0.5 * 0.1,
+        "b2": torch.zeros(V, device=device),
+    }
+    for p in params.values():
+        p.requires_grad_()  # tells autograd to compute a gradient for this tensor
+    optimizer = torch.optim.SGD(params.values(), lr=MLP_LR)  # step() does params -= lr * grad
+
+    def val_loss():
+        with torch.no_grad():
+            total = sum(F.cross_entropy(torch_forward(params, Xva[i:i + 8192]), Yva[i:i + 8192], reduction="sum")
+                        for i in range(0, len(Xva), 8192))
+        return total.item() / len(Xva)
+
+    for step in range(MLP_STEPS):
+        if step == MLP_STEPS * 3 // 4:
+            for group in optimizer.param_groups:
+                group["lr"] = MLP_LR / 10
+
+        batch = torch.randint(0, len(Xtr), (MLP_BATCH,), device=device)
+        # cross_entropy applies softmax and averages -log p(correct) over the batch, like mlp_loss.
+        loss = F.cross_entropy(torch_forward(params, Xtr[batch]), Ytr[batch])
+        optimizer.zero_grad()
+        loss.backward()   # autograd: every gradient train_mlp computes by hand
+        optimizer.step()
+
+        if step % 5000 == 0:
+            click.echo(f"torch: step {step}/{MLP_STEPS}, validation loss {val_loss():.3f}")
+
+    final_loss = val_loss()
+    save_mlp(TORCH_FILE, k, final_loss, sources, {n: p.detach().cpu().numpy() for n, p in params.items()})
+    click.echo(f"torch: device={device}, window={k}, validation loss {final_loss:.3f}, written to {TORCH_FILE}.")
 
 
 @cli.command()
@@ -279,7 +398,8 @@ def train(model, window, files):
 
     Trains on every .txt file in AUTOBOT_CORPUS_DIR (default .corpus) unless FILES
     are given. The Markov model is written to AUTOBOT_MARKOV_FILE (default
-    .data/markov.json) and the MLP to AUTOBOT_MLP_FILE (default .data/mlp.npz).
+    .data/markov.json), the MLP to AUTOBOT_MLP_FILE (default .data/mlp.npz) and the
+    PyTorch MLP to AUTOBOT_TORCH_FILE (default .data/mlp_torch.npz).
     """
     paths = list(files) or sorted(Path(CORPUS_DIR).glob("*.txt"))
     if not paths:
@@ -297,11 +417,15 @@ def train(model, window, files):
     sources = [str(p) for p in paths]
     failed = []
     for name in (MODELS if model == "all" else (model,)):
+        started = time.perf_counter()
         try:
             if name == "markov":
                 train_markov(texts, sources, window)
             elif name == "mlp":
                 train_mlp(texts, sources)
+            elif name == "torch":
+                train_torch(texts, sources)
+            click.echo(f"{name}: trained in {time.perf_counter() - started:.1f}s.")
         except Exception as e:
             # Keep going so one broken model doesn't stop the others from training.
             logger.error(f"Failed to train {name} model: {e}")

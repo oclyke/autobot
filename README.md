@@ -1,12 +1,15 @@
 # autobot
 
 A toy character-level text generator. It predicts the next character from the
-last few, using either a Markov model or a small neural network (an MLP)
-trained on public-domain books from [Standard Ebooks](https://standardebooks.org).
+last few, using a Markov model or a small neural network (an MLP, written once
+in numpy and once in PyTorch) trained on public-domain books from
+[Standard Ebooks](https://standardebooks.org).
 
 ## Setup
 
-Requires Python 3.12 or newer (for numpy 2.5) and `git`.
+Requires Python 3.12 or newer (for numpy 2.5) and `git`. PyTorch is a large
+download (a few GB with its CUDA libraries). It uses an NVIDIA GPU when one is
+available and falls back to the CPU otherwise.
 
 ```bash
 python3 -m venv .venv
@@ -18,7 +21,7 @@ pip install -r requirements.txt
 
 ```bash
 ./corpus fetch mark-twain_the-adventures-of-huckleberry-finn   # 1. download a book
-./transformer train                                            # 2. train both models (about a minute)
+./transformer train                                            # 2. train all three models (a few minutes)
 ./transformer reset                                            # 3. clear the text
 ./transformer generate -n 200                                  # 4. generate 200 characters and print them
 ```
@@ -44,8 +47,8 @@ dropped.
 ## 2. Train
 
 ```bash
-./transformer train              # train both models on every book in .corpus
-./transformer train -m markov    # train only one model: markov or mlp
+./transformer train              # train all models on every book in .corpus
+./transformer train -m torch     # train only one model: markov, mlp or torch
 ./transformer train -w 5         # Markov: use the last 5 characters as context
 ./transformer train .corpus/mark-twain_the-adventures-of-huckleberry-finn.txt
 ```
@@ -58,14 +61,37 @@ model fails, the others still train and the command exits with status 1.
   few seconds. Larger windows give more coherent text, but they copy more of
   the training text word for word and make a larger file.
 - **mlp** learns a character embedding and a one-hidden-layer network that
-  reads the last 8 characters, then writes the weights to `.data/mlp.npz`.
-  The last 10% of each book is held out for validation. Validation loss is
-  printed every 5,000 steps (lower is better; uniform guessing is 4.55).
-  Training takes about a minute. Its settings are the `MLP_*` constants at the
-  top of `transformer`.
+  reads the last `MLP_WINDOW` characters, then writes the weights to
+  `.data/mlp.npz`. It is plain numpy with a hand-written backward pass. The
+  last 10% of each book is held out for validation. Validation loss is printed
+  every 5,000 steps (lower is better; uniform guessing is 4.55). Its settings
+  are the `MLP_*` constants at the top of `transformer`.
+- **torch** is the same network, starting weights, settings and learning-rate
+  schedule as `mlp`, written in PyTorch so autograd computes the gradients. It
+  trains on the GPU when there is one and writes `.data/mlp_torch.npz` in the
+  same format as `mlp`.
 
-Each run replaces the previous model file. See
-[ARCHITECTURES.md](ARCHITECTURES.md) for how the models compare.
+Each model prints how long it took to train, and each run replaces the previous
+model file. See [ARCHITECTURES.md](ARCHITECTURES.md) for how the models compare.
+
+### GPU vs CPU
+
+Measured on an RTX 2060 with 7 books (4.15M characters), `MLP_WINDOW = 64`,
+20,000 steps of 256 windows:
+
+| | Training | Validation loss | Generating 1,000 characters |
+|---|---|---|---|
+| `mlp` (numpy, CPU) | 200 s | 1.831 | 0.2 s |
+| `torch`, CPU | 71 s | 1.817 | 1.0 s |
+| `torch`, GPU | 22 s | 1.827 | 1.4 s |
+
+The GPU speeds up training. For generation the numpy model is faster: one
+character at a time is too little work to keep a GPU busy, and starting torch
+and CUDA takes about a second.
+
+So by default the `torch` model trains with PyTorch (on the GPU when there is
+one), and `generate -m torch` runs its weights in numpy on the CPU. Setting
+`AUTOBOT_TORCH_DEVICE` (`cuda` or `cpu`) makes both use PyTorch on that device.
 
 ## 3. Generate
 
@@ -76,7 +102,7 @@ and prints the text so far.
 ./transformer reset                  # clear the text
 ./transformer generate               # append one character, using the MLP
 ./transformer generate -n 200        # append 200 characters
-./transformer generate -m markov     # use the Markov model instead
+./transformer generate -m markov     # use another model: markov, mlp or torch
 ./transformer state                  # print the text so far
 ```
 
@@ -113,6 +139,8 @@ Every setting can be set with an environment variable. Command-line flags
 | `AUTOBOT_WINDOW` | `3` | `transformer train`, Markov only (same as `-w`) |
 | `AUTOBOT_MARKOV_FILE` | `.data/markov.json` | `train` writes it, `generate -m markov` reads it |
 | `AUTOBOT_MLP_FILE` | `.data/mlp.npz` | `train` writes it, `generate -m mlp` reads it |
+| `AUTOBOT_TORCH_FILE` | `.data/mlp_torch.npz` | `train` writes it, `generate -m torch` reads it |
+| `AUTOBOT_TORCH_DEVICE` | unset | Unset: `train` uses the GPU if available, `generate` uses numpy. Set (`cuda`, `cpu`): both use PyTorch on that device |
 | `AUTOBOT_STATE_FILE` | `.data/state.txt` | `generate`, `state`, `reset` |
 | `AUTOBOT_CORPUS_DIR` | `.corpus` | `corpus fetch` writes it, `train` reads it |
 | `LOGURU_LEVEL` | `DEBUG` | Log verbosity (`INFO` hides the debug log of generated text) |
@@ -140,6 +168,7 @@ export AUTOBOT_GENERATE_MODEL=markov AUTOBOT_TEMPERATURE=0.7 LOGURU_LEVEL=INFO
 | `.corpus/` | Cleaned book text, one `.txt` per book |
 | `.data/markov.json` | Markov model: `{"window", "sources", "counts": {context: {next_char: count}}}` |
 | `.data/mlp.npz` | MLP weights (`C`, `W1`, `b1`, `W2`, `b2`) plus `window`, `val_loss` and `sources` |
+| `.data/mlp_torch.npz` | The PyTorch MLP, in the same format |
 | `.data/state.txt` | The text generated so far |
 
 `.corpus/` and `.data/` are generated and git-ignored. A fresh clone starts
