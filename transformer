@@ -1,6 +1,7 @@
 #! /usr/bin/env python3
 
 import json
+import math
 import os
 import time
 from collections import Counter, defaultdict
@@ -31,14 +32,28 @@ TOKENS = list(VOCAB)                          # position i <-> character
 INDEX = {t: i for i, t in enumerate(TOKENS)}  # character -> position
 RNG = np.random.default_rng()
 
-# MLP hyperparameters.
+# MLP hyperparameters (train -m mlp, numpy on the CPU).
 MLP_WINDOW = 8     # characters of context
 MLP_EMBED = 24     # numbers in each character's embedding
 MLP_HIDDEN = 512   # hidden units
 MLP_STEPS = 30000  # training steps (one batch each)
 MLP_BATCH = 256    # windows per step
 MLP_LR = 0.1       # learning rate, divided by 10 for the last quarter of training
-MLP_VAL = 0.1      # fraction at the end of each book held out for validation
+MLP_VAL = 0.1      # fraction at the end of each book held out for validation (shared by both MLPs)
+
+# PyTorch MLP hyperparameters (train -m torch). Same network as the numpy MLP, set separately so GPU runs
+# can be longer and tuned without slowing down the numpy one.
+TORCH_WINDOW = 8          # characters of context
+TORCH_EMBED = 24          # numbers in each character's embedding
+TORCH_HIDDEN = 2048       # hidden units
+TORCH_STEPS = 100000      # training steps (one batch each)
+TORCH_BATCH = 256         # windows per step
+TORCH_LR = 0.3            # peak learning rate
+TORCH_SCHEDULE = "cosine" # how the learning rate falls during training: "cosine", "linear" or "step"
+TORCH_WARMUP = 0.0        # fraction of steps spent ramping the learning rate up from 0 to TORCH_LR
+# Chosen by GPU sweeps on 7 books (window 8, 100K steps): 2048 hidden units, peak 0.3 and cosine gave the
+# lowest validation loss (1.376, against 1.432 for the best Markov model). Peaks of 0.1 and 0.6 did worse;
+# cosine, linear and step schedules finished within 0.002 of each other.
 
 class Predictor:
     def predict(self, state):
@@ -334,17 +349,37 @@ def torch_forward(params, X):
     h = (E @ params["W1"] + params["b1"]).tanh()     # hidden layer
     return h @ params["W2"] + params["b2"]           # one score per token
 
-def train_torch(texts, sources):
-    """Trains the same MLP as train_mlp with PyTorch (on the GPU when there is one) and writes TORCH_FILE.
+def torch_lr(step):
+    """Learning rate for a training step: an optional warm-up to TORCH_LR, then a fall set by TORCH_SCHEDULE.
 
-    Same shapes, starting weights, batch size, learning-rate schedule and loss as train_mlp. The difference
-    is that autograd computes the gradients that train_mlp works out by hand.
+    - cosine: falls smoothly from TORCH_LR to 0, slowly at first and last, fastest in the middle.
+    - linear: falls in a straight line from TORCH_LR to 0.
+    - step:   TORCH_LR, then TORCH_LR / 10 for the last quarter (the numpy MLP's schedule).
+    """
+    if TORCH_SCHEDULE not in ("cosine", "linear", "step"):
+        raise ValueError(f"unknown TORCH_SCHEDULE {TORCH_SCHEDULE!r}; use 'cosine', 'linear' or 'step'")
+    warmup = int(TORCH_STEPS * TORCH_WARMUP)
+    if step < warmup:
+        return TORCH_LR * (step + 1) / warmup
+    progress = (step - warmup) / max(1, TORCH_STEPS - warmup)  # 0 -> 1 over the rest of training
+    if TORCH_SCHEDULE == "cosine":
+        return TORCH_LR * 0.5 * (1 + math.cos(math.pi * progress))
+    if TORCH_SCHEDULE == "linear":
+        return TORCH_LR * (1 - progress)
+    return TORCH_LR if progress < 0.75 else TORCH_LR / 10  # step
+
+def train_torch(texts, sources):
+    """Trains the MLP with PyTorch (on the GPU when there is one) and writes TORCH_FILE.
+
+    The same network and loss as train_mlp, with its own TORCH_* settings and learning-rate schedule.
+    Autograd computes the gradients that train_mlp works out by hand.
     """
     import torch
     import torch.nn.functional as F
 
+    torch_lr(0)  # reject a bad TORCH_SCHEDULE before spending time on the dataset
     device = torch_device()
-    k, d, H, V = MLP_WINDOW, MLP_EMBED, MLP_HIDDEN, len(TOKENS)
+    k, d, H, V = TORCH_WINDOW, TORCH_EMBED, TORCH_HIDDEN, len(TOKENS)
     # Move the whole dataset to the device once, so batches never cross between CPU and GPU.
     Xtr, Ytr, Xva, Yva = (torch.from_numpy(a).to(device) for a in mlp_dataset(texts, k))
 
@@ -357,7 +392,7 @@ def train_torch(texts, sources):
     }
     for p in params.values():
         p.requires_grad_()  # tells autograd to compute a gradient for this tensor
-    optimizer = torch.optim.SGD(params.values(), lr=MLP_LR)  # step() does params -= lr * grad
+    optimizer = torch.optim.SGD(params.values(), lr=torch_lr(0))  # step() does params -= lr * grad
 
     def val_loss():
         with torch.no_grad():
@@ -365,24 +400,26 @@ def train_torch(texts, sources):
                         for i in range(0, len(Xva), 8192))
         return total.item() / len(Xva)
 
-    for step in range(MLP_STEPS):
-        if step == MLP_STEPS * 3 // 4:
-            for group in optimizer.param_groups:
-                group["lr"] = MLP_LR / 10
+    report_every = max(1, TORCH_STEPS // 10)
+    for step in range(TORCH_STEPS):
+        lr = torch_lr(step)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
 
-        batch = torch.randint(0, len(Xtr), (MLP_BATCH,), device=device)
+        batch = torch.randint(0, len(Xtr), (TORCH_BATCH,), device=device)
         # cross_entropy applies softmax and averages -log p(correct) over the batch, like mlp_loss.
         loss = F.cross_entropy(torch_forward(params, Xtr[batch]), Ytr[batch])
         optimizer.zero_grad()
         loss.backward()   # autograd: every gradient train_mlp computes by hand
         optimizer.step()
 
-        if step % 5000 == 0:
-            click.echo(f"torch: step {step}/{MLP_STEPS}, validation loss {val_loss():.3f}")
+        if step % report_every == 0:
+            click.echo(f"torch: step {step}/{TORCH_STEPS}, lr {lr:.4f}, validation loss {val_loss():.3f}")
 
     final_loss = val_loss()
     save_mlp(TORCH_FILE, k, final_loss, sources, {n: p.detach().cpu().numpy() for n, p in params.items()})
-    click.echo(f"torch: device={device}, window={k}, validation loss {final_loss:.3f}, written to {TORCH_FILE}.")
+    click.echo(f"torch: device={device}, window={k}, schedule={TORCH_SCHEDULE}, "
+               f"validation loss {final_loss:.3f}, written to {TORCH_FILE}.")
 
 
 @cli.command()

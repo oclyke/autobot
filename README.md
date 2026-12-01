@@ -66,18 +66,23 @@ model fails, the others still train and the command exits with status 1.
   last 10% of each book is held out for validation. Validation loss is printed
   every 5,000 steps (lower is better; uniform guessing is 4.55). Its settings
   are the `MLP_*` constants at the top of `transformer`.
-- **torch** is the same network, starting weights, settings and learning-rate
-  schedule as `mlp`, written in PyTorch so autograd computes the gradients. It
-  trains on the GPU when there is one and writes `.data/mlp_torch.npz` in the
-  same format as `mlp`.
+- **torch** is the same network as `mlp`, written in PyTorch so autograd
+  computes the gradients. It trains on the GPU when there is one and writes
+  `.data/mlp_torch.npz` in the same format as `mlp`. It has its own settings,
+  the `TORCH_*` constants, so GPU runs can be longer without slowing down
+  `mlp`. The defaults are 2,048 hidden units and 100,000 steps, with a
+  learning rate that starts at 0.3 and falls to 0 along a cosine curve
+  (`TORCH_SCHEDULE`, which can also be `linear` or `step`). That takes about
+  50 seconds on an RTX 2060 and reaches a validation loss of about 1.38, against
+  1.43 for the best Markov model on the same books.
 
 Each model prints how long it took to train, and each run replaces the previous
 model file. See [ARCHITECTURES.md](ARCHITECTURES.md) for how the models compare.
 
 ### GPU vs CPU
 
-Measured on an RTX 2060 with 7 books (4.15M characters), `MLP_WINDOW = 64`,
-20,000 steps of 256 windows:
+Measured on an RTX 2060 with 7 books (4.15M characters), both models set to
+window 64 and 20,000 steps of 256 windows:
 
 | | Training | Validation loss | Generating 1,000 characters |
 |---|---|---|---|
